@@ -1,0 +1,7 @@
+画像一括工房 処理結果サンプル(架空の例です)
+設定: 出力幅1200 / 出力形式PNG / 出力先は別フォルダ
+
+成功     product-photo-01.jpg -> product-photo-01.png  2400x1600 -> 1200x800 (PNG)
+成功     thumbnail.png        -> thumbnail.png         1920x1080 -> 1200x675 (PNG)
+スキップ memo.txt             -> -                     対応外の形式のためスキップしました(対応入力: PNG / JPEG / BMP / GIF / TIFF)。
+失敗     broken.png           -> -                     処理に失敗しました: (壊れた画像の例)
