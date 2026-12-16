@@ -25,6 +25,8 @@ Public Module SelfTestRunner
         TestComputeSize()
         TestProcess(inputDir, outDir)
         TestInvalid(inputDir, outDir)
+        TestCollision(inputDir, outDir)
+        TestExifAndAlpha(inputDir, outDir)
         TestEditionGates()
 
         Dim summary = $"selftest: {_passed} passed, {_failed} failed"
@@ -84,6 +86,9 @@ Public Module SelfTestRunner
     End Function
 
     Private Function RawFormatOf(filePath As String) As Guid
+        If String.IsNullOrEmpty(filePath) OrElse Not File.Exists(filePath) Then
+            Return Guid.Empty
+        End If
         Using fs As New FileStream(filePath, FileMode.Open, FileAccess.Read)
             Using img = Image.FromStream(fs)
                 Return img.RawFormat.Guid
@@ -227,6 +232,8 @@ Public Module SelfTestRunner
               FormatHelper.IsSupportedInput("a.PNG") AndAlso
               FormatHelper.IsSupportedInput("b.jpeg") AndAlso
               Not FormatHelper.IsSupportedInput("c.webp") AndAlso
+              FormatHelper.IsProOnlyInput("c.webp") AndAlso
+              FormatHelper.IsProOnlyInput("e.heic") AndAlso
               Not FormatHelper.IsSupportedInput("d.txt"))
     End Sub
 
@@ -236,7 +243,197 @@ Public Module SelfTestRunner
         Check("edition-pro-features-off",
               Not EditionGate.CanWatermark AndAlso Not EditionGate.CanPreset AndAlso
               Not EditionGate.CanNamingPattern AndAlso Not EditionGate.CanMultiSize AndAlso
-              Not EditionGate.CanRecursive)
+              Not EditionGate.CanRecursive AndAlso Not EditionGate.CanParallelBatch AndAlso
+              Not EditionGate.CanWebpHeic AndAlso Not EditionGate.CanPresetShare)
+    End Sub
+
+    ' ---------- 上書き防止・同名回避 ----------
+
+    Private Sub TestCollision(inputDir As String, outDir As String)
+        Dim runId = Guid.NewGuid().ToString("N").Substring(0, 8)
+        Dim srcDir = Path.Combine(inputDir, "collision-src-" & runId)
+        Dim dstDir = Path.Combine(outDir, "collision-" & runId)
+        Directory.CreateDirectory(srcDir)
+        Directory.CreateDirectory(dstDir)
+        Dim src = MakeSample(Path.Combine(srcDir, "photo.png"), 60, 30, ImageFormat.Png)
+        Dim sentinel = Path.Combine(dstDir, "photo.png")
+        File.WriteAllText(sentinel, "sentinel-do-not-overwrite", New UTF8Encoding(False))
+
+        Dim o1 = Options(dstDir, 30, OutputImageFormat.Png)
+        Dim r1 = ImageProcessor.ProcessOne(src, o1)
+        Check("collision-rename-success", r1.Status = ProcessStatus.Success AndAlso
+              Path.GetFileName(r1.OutputPath) = "photo_1.png", r1.Message)
+        Check("collision-sentinel-unchanged",
+              File.ReadAllText(sentinel) = "sentinel-do-not-overwrite")
+
+        Dim o2 = Options(dstDir, 30, OutputImageFormat.Png)
+        o2.Collision = CollisionPolicy.Skip
+        Dim r2 = ImageProcessor.ProcessOne(src, o2)
+        Check("collision-skip", r2.Status = ProcessStatus.Skipped AndAlso
+              r2.Message.Contains("上書き防止"), r2.Message)
+        Check("collision-skip-sentinel-unchanged",
+              File.ReadAllText(sentinel) = "sentinel-do-not-overwrite")
+
+        Dim o3 = Options(dstDir, 30, OutputImageFormat.Png)
+        o3.Collision = CollisionPolicy.Fail
+        Dim r3 = ImageProcessor.ProcessOne(src, o3)
+        Check("collision-fail", r3.Status = ProcessStatus.Failed AndAlso
+              r3.Message.Contains("上書き防止"), r3.Message)
+
+        Dim srcDir2 = Path.Combine(inputDir, "collision-src2")
+        Directory.CreateDirectory(srcDir2)
+        Dim src2 = MakeSample(Path.Combine(srcDir2, "photo.png"), 40, 40, ImageFormat.Png)
+        Dim manyDir = Path.Combine(outDir, "collision-many")
+        Dim many = ImageProcessor.ProcessMany({src, src2},
+                                              Options(manyDir, 20, OutputImageFormat.Png))
+        Check("collision-batch-same-name",
+              many.All(Function(r) r.Status = ProcessStatus.Success) AndAlso
+              many(0).OutputPath <> many(1).OutputPath AndAlso
+              many.All(Function(r) File.Exists(r.OutputPath)),
+              String.Join(" / ", many.Select(Function(r) r.Message)))
+
+        Dim tricky = Path.Combine(outDir, "..", "input", "collision-src-" & runId)
+        Dim rTricky = ImageProcessor.ProcessOne(src, Options(tricky, 30, OutputImageFormat.Png))
+        Check("collision-same-folder-relative",
+              rTricky.Status = ProcessStatus.Skipped, rTricky.Message)
+
+        Dim threw = False
+        Try
+            Using bmp As New Bitmap(10, 10)
+                ImageProcessor.SaveBitmap(bmp, sentinel, OutputImageFormat.Png, 85)
+            End Using
+        Catch ex As IOException
+            threw = True
+        End Try
+        Check("savebitmap-refuses-overwrite", threw AndAlso
+              File.ReadAllText(sentinel) = "sentinel-do-not-overwrite")
+
+        Dim resDir = Path.Combine(outDir, "reserve")
+        Dim p1 = ImageProcessor.TryReserveOutputPath(resDir, "a.png",
+                                                     CollisionPolicy.RenameWithSuffix)
+        Dim p2 = ImageProcessor.TryReserveOutputPath(resDir, "a.png",
+                                                     CollisionPolicy.RenameWithSuffix)
+        Check("reserve-unique", p1 <> p2 AndAlso File.Exists(p1) AndAlso File.Exists(p2))
+        Check("reserve-skip-nothing",
+              ImageProcessor.TryReserveOutputPath(resDir, "a.png",
+                                                  CollisionPolicy.Skip) Is Nothing)
+        ImageProcessor.ReleaseReservation(p1)
+        ImageProcessor.ReleaseReservation(p2)
+    End Sub
+
+    ' ---------- EXIF回転・GPS・透過 ----------
+
+    Private Function MakePropertyItem(id As Integer, type As Short,
+                                      value As Byte()) As PropertyItem
+        Dim item = DirectCast(
+            System.Runtime.CompilerServices.RuntimeHelpers.
+                GetUninitializedObject(GetType(PropertyItem)), PropertyItem)
+        item.Id = id
+        item.Type = type
+        item.Value = value
+        item.Len = value.Length
+        Return item
+    End Function
+
+    ''' <summary>EXIF回転6・GPS・説明文を持つJPEGを作る(架空の座標)。</summary>
+    Private Function MakeExifJpeg(filePath As String) As String
+        Using bmp As New Bitmap(80, 40, PixelFormat.Format24bppRgb)
+            Using g = Graphics.FromImage(bmp)
+                g.Clear(Color.FromArgb(255, 30, 60, 200))
+                Using brush As New SolidBrush(Color.FromArgb(255, 230, 30, 30))
+                    g.FillRectangle(brush, 0, 0, 20, 40)
+                End Using
+            End Using
+            bmp.SetPropertyItem(MakePropertyItem(ImageProcessor.TagOrientation, 3,
+                                                 BitConverter.GetBytes(CUShort(6))))
+            Dim desc = Encoding.ASCII.GetBytes("sample-description" & ChrW(0))
+            bmp.SetPropertyItem(MakePropertyItem(&H10E, 2, desc))
+            bmp.SetPropertyItem(MakePropertyItem(1, 2, Encoding.ASCII.GetBytes("N" & ChrW(0))))
+            Dim rationals As New List(Of Byte)()
+            For Each pair In {(35, 1), (41, 1), (0, 1)}
+                rationals.AddRange(BitConverter.GetBytes(pair.Item1))
+                rationals.AddRange(BitConverter.GetBytes(pair.Item2))
+            Next
+            bmp.SetPropertyItem(MakePropertyItem(2, 5, rationals.ToArray()))
+            bmp.Save(filePath, ImageFormat.Jpeg)
+        End Using
+        Return filePath
+    End Function
+
+    Private Sub TestExifAndAlpha(inputDir As String, outDir As String)
+        Dim exifDir = Path.Combine(inputDir, "exif-src")
+        Directory.CreateDirectory(exifDir)
+        Dim src = MakeExifJpeg(Path.Combine(exifDir, "rotated.jpg"))
+
+        Using raw = ImageProcessor.LoadBitmap(src, applyExifOrientation:=False)
+            Check("exif-fixture-orientation", ImageProcessor.GetOrientation(raw) = 6)
+            Check("exif-fixture-gps", ImageProcessor.HasGpsTags(raw))
+            Check("exif-fixture-size", raw.Width = 80 AndAlso raw.Height = 40)
+        End Using
+
+        Dim o1 = Options(Path.Combine(outDir, "exif-default"), 0, OutputImageFormat.Jpeg)
+        Dim r1 = ImageProcessor.ProcessOne(src, o1)
+        Check("exif-default-success", r1.Status = ProcessStatus.Success, r1.Message)
+        Check("exif-orientation-applied-size",
+              r1.OutputWidth = 40 AndAlso r1.OutputHeight = 80,
+              $"{r1.OutputWidth}x{r1.OutputHeight}")
+        Using outBmp = ImageProcessor.LoadBitmap(r1.OutputPath, applyExifOrientation:=False)
+            Check("exif-default-no-gps", Not ImageProcessor.HasGpsTags(outBmp))
+            Check("exif-default-no-description",
+                  Not outBmp.PropertyIdList.Contains(&H10E))
+            Check("exif-default-orientation-reset",
+                  ImageProcessor.GetOrientation(outBmp) = 1)
+            Dim top = outBmp.GetPixel(20, 4)
+            Dim bottom = outBmp.GetPixel(20, 75)
+            Check("exif-orientation-pixel", top.R > 150 AndAlso bottom.B > 120,
+                  $"top={top} bottom={bottom}")
+        End Using
+
+        Dim o2 = Options(Path.Combine(outDir, "exif-keep-nogps"), 0, OutputImageFormat.Jpeg)
+        o2.Metadata = MetadataPolicy.KeepWithoutGps
+        Dim r2 = ImageProcessor.ProcessOne(src, o2)
+        Using outBmp = ImageProcessor.LoadBitmap(r2.OutputPath, applyExifOrientation:=False)
+            Check("exif-keep-nogps-no-gps", Not ImageProcessor.HasGpsTags(outBmp))
+            Check("exif-keep-nogps-description-kept",
+                  outBmp.PropertyIdList.Contains(&H10E))
+        End Using
+
+        Dim o3 = Options(Path.Combine(outDir, "exif-keep-all"), 0, OutputImageFormat.Jpeg)
+        o3.Metadata = MetadataPolicy.KeepAll
+        Dim r3 = ImageProcessor.ProcessOne(src, o3)
+        Using outBmp = ImageProcessor.LoadBitmap(r3.OutputPath, applyExifOrientation:=False)
+            Check("exif-keep-all-gps-kept", ImageProcessor.HasGpsTags(outBmp))
+        End Using
+
+        Dim o4 = Options(Path.Combine(outDir, "exif-no-rotate"), 0, OutputImageFormat.Jpeg)
+        o4.ApplyExifOrientation = False
+        Dim r4 = ImageProcessor.ProcessOne(src, o4)
+        Check("exif-no-rotate-size", r4.OutputWidth = 80 AndAlso r4.OutputHeight = 40,
+              $"{r4.OutputWidth}x{r4.OutputHeight}")
+
+        Dim alphaPng = Path.Combine(inputDir, "alpha.png")
+        Dim oPng = Options(Path.Combine(outDir, "alpha-png"), 0, OutputImageFormat.Png)
+        Dim rPng = ImageProcessor.ProcessOne(alphaPng, oPng)
+        Using outBmp = ImageProcessor.LoadBitmap(rPng.OutputPath)
+            Check("alpha-png-preserved", outBmp.GetPixel(2, 2).A = 0,
+                  outBmp.GetPixel(2, 2).ToString())
+        End Using
+        Dim oJpeg = Options(Path.Combine(outDir, "alpha-black"), 0, OutputImageFormat.Jpeg)
+        oJpeg.AlphaBackgroundArgb = Color.Black.ToArgb()
+        Dim rJpeg = ImageProcessor.ProcessOne(alphaPng, oJpeg)
+        Using outBmp = ImageProcessor.LoadBitmap(rJpeg.OutputPath)
+            Dim c = outBmp.GetPixel(2, 2)
+            Check("alpha-jpeg-black-background", c.R < 20 AndAlso c.G < 20 AndAlso c.B < 20,
+                  c.ToString())
+        End Using
+        Dim oBmp = Options(Path.Combine(outDir, "alpha-bmp"), 0, OutputImageFormat.Bmp)
+        oBmp.AlphaBackgroundArgb = Color.Black.ToArgb()
+        Dim rBmp = ImageProcessor.ProcessOne(alphaPng, oBmp)
+        Using outBmp = ImageProcessor.LoadBitmap(rBmp.OutputPath)
+            Dim c = outBmp.GetPixel(2, 2)
+            Check("alpha-bmp-black-background", c.R < 20 AndAlso c.G < 20 AndAlso c.B < 20,
+                  c.ToString())
+        End Using
     End Sub
 
 End Module
