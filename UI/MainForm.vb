@@ -96,8 +96,7 @@ Public Class MainForm
         optionsPanel.Controls.Add(MakeLabel("出力形式:"))
         CmbFormat.DropDownStyle = ComboBoxStyle.DropDownList
         CmbFormat.Width = 190
-        For Each f In {OutputImageFormat.Png, OutputImageFormat.Jpeg,
-                       OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+        For Each f In AvailableFormats()
             CmbFormat.Items.Add(FormatHelper.DisplayName(f))
         Next
         CmbFormat.SelectedIndex = 0
@@ -215,7 +214,9 @@ Public Class MainForm
     Private Sub OnAddFiles(sender As Object, e As EventArgs)
         Using dlg As New OpenFileDialog With {
             .Multiselect = True,
-            .Filter = "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|すべてのファイル|*.*"}
+            .Filter = If(EditionGate.IsPro,
+                         "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif|すべてのファイル|*.*",
+                         "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|すべてのファイル|*.*")}
             If dlg.ShowDialog(Me) = DialogResult.OK Then AddPaths(dlg.FileNames)
         End Using
     End Sub
@@ -283,9 +284,19 @@ Public Class MainForm
 
     ' ---------- 処理 ----------
 
+    ''' <summary>選べる出力形式。WebPは有料版のみ(HEIC出力は対応なし)。</summary>
+    Protected Shared Function AvailableFormats() As OutputImageFormat()
+        If EditionGate.IsPro Then
+            Return {OutputImageFormat.Png, OutputImageFormat.Jpeg,
+                    OutputImageFormat.Bmp, OutputImageFormat.WebP,
+                    OutputImageFormat.KeepOriginal}
+        End If
+        Return {OutputImageFormat.Png, OutputImageFormat.Jpeg,
+                OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+    End Function
+
     Protected Function ReadBaseOptions() As BatchOptions
-        Dim formats = {OutputImageFormat.Png, OutputImageFormat.Jpeg,
-                       OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+        Dim formats = AvailableFormats()
         Dim collisions = {CollisionPolicy.RenameWithSuffix, CollisionPolicy.Skip,
                           CollisionPolicy.Fail}
         Dim metadatas = {MetadataPolicy.StripAll, MetadataPolicy.KeepWithoutGps,
