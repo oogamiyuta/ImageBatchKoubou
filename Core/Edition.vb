@@ -62,4 +62,22 @@ Public Module EditionGate
         End Get
     End Property
 
+    Public ReadOnly Property CanParallelBatch As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
+    Public ReadOnly Property CanWebpHeic As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
+    Public ReadOnly Property CanPresetShare As Boolean
+        Get
+            Return False
+        End Get
+    End Property
+
 End Module

@@ -16,6 +16,10 @@ Public Class MainForm
     Protected ReadOnly CmbFormat As New ComboBox()
     Protected ReadOnly NumQuality As New NumericUpDown()
     Protected ReadOnly TxtOutput As New TextBox()
+    Protected ReadOnly CmbCollision As New ComboBox()
+    Protected ReadOnly CmbMetadata As New ComboBox()
+    Protected ReadOnly CmbAlphaBackground As New ComboBox()
+    Protected ReadOnly ChkExifOrientation As New CheckBox()
     Protected ReadOnly BtnRun As New Button()
     Protected ReadOnly LblStatus As New Label()
     Protected ReadOnly ExtraPanel As New FlowLayoutPanel()
@@ -92,8 +96,7 @@ Public Class MainForm
         optionsPanel.Controls.Add(MakeLabel("出力形式:"))
         CmbFormat.DropDownStyle = ComboBoxStyle.DropDownList
         CmbFormat.Width = 190
-        For Each f In {OutputImageFormat.Png, OutputImageFormat.Jpeg,
-                       OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+        For Each f In AvailableFormats()
             CmbFormat.Items.Add(FormatHelper.DisplayName(f))
         Next
         CmbFormat.SelectedIndex = 0
@@ -104,6 +107,35 @@ Public Class MainForm
         NumQuality.Value = 85
         NumQuality.Width = 70
         optionsPanel.Controls.Add(NumQuality)
+        ' --- 上書き防止・EXIF・透過背景 ---
+        optionsPanel.Controls.Add(MakeLabel("同名ファイル:"))
+        CmbCollision.DropDownStyle = ComboBoxStyle.DropDownList
+        CmbCollision.Width = 190
+        For Each c In {CollisionPolicy.RenameWithSuffix, CollisionPolicy.Skip,
+                       CollisionPolicy.Fail}
+            CmbCollision.Items.Add(FormatHelper.CollisionDisplayName(c))
+        Next
+        CmbCollision.SelectedIndex = 0
+        optionsPanel.Controls.Add(CmbCollision)
+        ChkExifOrientation.Text = "EXIF回転を反映"
+        ChkExifOrientation.AutoSize = True
+        ChkExifOrientation.Checked = True
+        optionsPanel.Controls.Add(ChkExifOrientation)
+        optionsPanel.Controls.Add(MakeLabel("メタデータ:"))
+        CmbMetadata.DropDownStyle = ComboBoxStyle.DropDownList
+        CmbMetadata.Width = 210
+        For Each m In {MetadataPolicy.StripAll, MetadataPolicy.KeepWithoutGps,
+                       MetadataPolicy.KeepAll}
+            CmbMetadata.Items.Add(FormatHelper.MetadataDisplayName(m))
+        Next
+        CmbMetadata.SelectedIndex = 0
+        optionsPanel.Controls.Add(CmbMetadata)
+        optionsPanel.Controls.Add(MakeLabel("透過の背景(JPEG/BMP):"))
+        CmbAlphaBackground.DropDownStyle = ComboBoxStyle.DropDownList
+        CmbAlphaBackground.Width = 90
+        CmbAlphaBackground.Items.AddRange({"白", "黒", "グレー"})
+        CmbAlphaBackground.SelectedIndex = 0
+        optionsPanel.Controls.Add(CmbAlphaBackground)
         root.Controls.Add(optionsPanel, 0, 1)
 
         ' --- 追加設定(有料版が使う。無料版は案内のみ) ---
@@ -155,7 +187,7 @@ Public Class MainForm
         Dim statusLabel As New ToolStripStatusLabel With {
             .Text = $"対応入力: {FormatHelper.SupportedInputText} / " &
                     $"対応出力: {FormatHelper.SupportedOutputText}。" &
-                    "元画像は変更しません。"}
+                    "元画像は変更せず、同名ファイルも上書きしません。"}
         statusBar.Items.Add(statusLabel)
         Controls.Add(statusBar)
         LblStatus.Visible = False
@@ -182,7 +214,9 @@ Public Class MainForm
     Private Sub OnAddFiles(sender As Object, e As EventArgs)
         Using dlg As New OpenFileDialog With {
             .Multiselect = True,
-            .Filter = "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|すべてのファイル|*.*"}
+            .Filter = If(EditionGate.IsPro,
+                         "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff;*.webp;*.heic;*.heif|すべてのファイル|*.*",
+                         "画像ファイル|*.png;*.jpg;*.jpeg;*.bmp;*.gif;*.tif;*.tiff|すべてのファイル|*.*")}
             If dlg.ShowDialog(Me) = DialogResult.OK Then AddPaths(dlg.FileNames)
         End Using
     End Sub
@@ -250,15 +284,55 @@ Public Class MainForm
 
     ' ---------- 処理 ----------
 
+    ''' <summary>選べる出力形式。WebPは有料版のみ(HEIC出力は対応なし)。</summary>
+    Protected Shared Function AvailableFormats() As OutputImageFormat()
+        If EditionGate.IsPro Then
+            Return {OutputImageFormat.Png, OutputImageFormat.Jpeg,
+                    OutputImageFormat.Bmp, OutputImageFormat.WebP,
+                    OutputImageFormat.KeepOriginal}
+        End If
+        Return {OutputImageFormat.Png, OutputImageFormat.Jpeg,
+                OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+    End Function
+
     Protected Function ReadBaseOptions() As BatchOptions
-        Dim formats = {OutputImageFormat.Png, OutputImageFormat.Jpeg,
-                       OutputImageFormat.Bmp, OutputImageFormat.KeepOriginal}
+        Dim formats = AvailableFormats()
+        Dim collisions = {CollisionPolicy.RenameWithSuffix, CollisionPolicy.Skip,
+                          CollisionPolicy.Fail}
+        Dim metadatas = {MetadataPolicy.StripAll, MetadataPolicy.KeepWithoutGps,
+                         MetadataPolicy.KeepAll}
+        Dim backgrounds = {-1, -16777216, -8355712} ' 白 / 黒 / グレー(ARGB)
         Return New BatchOptions With {
             .TargetWidth = CInt(NumWidth.Value),
             .AllowUpscale = ChkUpscale.Checked,
             .Format = formats(Math.Max(0, CmbFormat.SelectedIndex)),
             .JpegQuality = CInt(NumQuality.Value),
-            .OutputFolder = TxtOutput.Text.Trim()}
+            .OutputFolder = TxtOutput.Text.Trim(),
+            .Collision = collisions(Math.Max(0, CmbCollision.SelectedIndex)),
+            .ApplyExifOrientation = ChkExifOrientation.Checked,
+            .Metadata = metadatas(Math.Max(0, CmbMetadata.SelectedIndex)),
+            .AlphaBackgroundArgb = backgrounds(Math.Max(0, CmbAlphaBackground.SelectedIndex))}
+    End Function
+
+    ''' <summary>有料版プリセット適用用に共通の安全設定を画面へ反映する。</summary>
+    Protected Sub ApplySafetyOptions(collisionName As String, metadataName As String,
+                                     applyExifOrientation As Boolean,
+                                     alphaBackgroundName As String)
+        Dim collisions = {"RenameWithSuffix", "Skip", "Fail"}
+        Dim ci = Array.IndexOf(collisions, collisionName)
+        If ci >= 0 Then CmbCollision.SelectedIndex = ci
+        Dim metadatas = {"StripAll", "KeepWithoutGps", "KeepAll"}
+        Dim mi = Array.IndexOf(metadatas, metadataName)
+        If mi >= 0 Then CmbMetadata.SelectedIndex = mi
+        ChkExifOrientation.Checked = applyExifOrientation
+        Dim backgrounds = {"White", "Black", "Gray"}
+        Dim bi = Array.IndexOf(backgrounds, alphaBackgroundName)
+        If bi >= 0 Then CmbAlphaBackground.SelectedIndex = bi
+    End Sub
+
+    Protected Function AlphaBackgroundName() As String
+        Dim backgrounds = {"White", "Black", "Gray"}
+        Return backgrounds(Math.Max(0, CmbAlphaBackground.SelectedIndex))
     End Function
 
     Protected Function GetInputFiles() As List(Of String)
